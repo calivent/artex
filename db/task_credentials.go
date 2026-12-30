@@ -36,6 +36,11 @@ type TaskCredentialInput struct {
 	Password string
 	Source   string
 	Note     string
+	// PreserveSource keeps the stored row's source when an update targets an
+	// existing account (main-agent operator updates), while a new row still takes
+	// Source. Worker writes leave it false so a guessed password can never promote
+	// an agent-recorded account into a predefined operator account.
+	PreserveSource bool
 }
 
 var (
@@ -69,7 +74,7 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 	if err != nil {
 		return TaskCredential{}, err
 	}
-	if in.Source != "user" {
+	if in.Source != "user" && !in.PreserveSource {
 		return upsertTaskCredential(context.Background(), d, taskID, in)
 	}
 	tx, err := d.Begin()
@@ -84,8 +89,14 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 	if err != nil {
 		return TaskCredential{}, err
 	}
-	if err := deleteCoverageEpochs(tx, taskID); err != nil {
-		return TaskCredential{}, err
+	// Source-preserving main-agent writes keep an existing operator row's
+	// source=user; reset persisted epochs whenever the resulting row is an
+	// operator credential. New agent-created rows and worker writes stay agent
+	// and leave the epochs alone.
+	if c.Source == "user" {
+		if err := deleteCoverageEpochs(tx, taskID); err != nil {
+			return TaskCredential{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return TaskCredential{}, err
@@ -108,7 +119,7 @@ func upsertTaskCredential(ctx context.Context, q sqlExecQuerier, taskID int64, i
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (task_id, domain, username) DO UPDATE
 		SET password = EXCLUDED.password,
-		    source   = EXCLUDED.source,
+		    source   = CASE WHEN $7 THEN task_credentials.source ELSE EXCLUDED.source END,
 		    note     = CASE WHEN EXCLUDED.note = '' THEN task_credentials.note ELSE EXCLUDED.note END,
 		    updated_at = now()
 		RETURNING id, task_id, domain, username, password, source, note, created_at, updated_at`
@@ -127,8 +138,11 @@ func upsertTaskCredential(ctx context.Context, q sqlExecQuerier, taskID int64, i
 		WHERE task_credentials.source <> 'user' OR task_credentials.password = ''
 		RETURNING id, task_id, domain, username, password, source, note, created_at, updated_at`
 	}
-	err = q.QueryRowContext(ctx, query,
-		taskID, in.Domain, in.Username, pass, in.Source, in.Note).
+	args := []any{taskID, in.Domain, in.Username, pass, in.Source, in.Note, in.PreserveSource}
+	if in.Source == "agent" {
+		args = args[:6]
+	}
+	err = q.QueryRowContext(ctx, query, args...).
 		Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		if in.Source == "agent" && errors.Is(err, sql.ErrNoRows) {
@@ -205,4 +219,10 @@ func (s *ExplorationStore) UpsertTaskCredential(taskID int64, in TaskCredentialI
 
 func (s *ExplorationStore) TaskCredentials(taskID int64) ([]TaskCredential, error) {
 	return s.db.TaskCredentials(taskID)
+}
+
+// TaskCredentialsContext lists a task's credentials with a caller-supplied
+// context so a cancelled turn or chat stops waiting on the database.
+func (s *ExplorationStore) TaskCredentialsContext(ctx context.Context, taskID int64) ([]TaskCredential, error) {
+	return s.db.TaskCredentialsContext(ctx, taskID)
 }
