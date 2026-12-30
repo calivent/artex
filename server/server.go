@@ -1431,6 +1431,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/traffic/export/har", perm.Authenticated, s.exportTrafficHAR)
 	s.handle(mux, "GET /api/commands", perm.Authenticated, s.pgListCommands)
 	s.handle(mux, "GET /api/commands/stats", perm.Authenticated, s.pgToolStats) // aggregate call counts per tool
+	s.handle(mux, "GET /api/llm/telemetry", perm.Authenticated, s.llmTelemetry)
 	s.handle(mux, "GET /api/llm/records", perm.Authenticated, s.pgListLLMRecords)
 	s.handle(mux, "GET /api/llm/context/summary", perm.Authenticated, s.pgLLMContextSummary)
 	s.handle(mux, "DELETE /api/llm/records", perm.Authenticated, s.pgDeleteLLMRecords)
@@ -1648,6 +1649,10 @@ func (s *Server) handlerFor(mux *apiMux) http.Handler {
 		if r.URL.Path == "/api/target-gate/posture" {
 			w.Header().Set("Cache-Control", "no-store")
 		}
+		// Model timings and capabilities also vary with the caller's login.
+		if r.URL.Path == "/api/llm/telemetry" || r.URL.Path == "/api/health" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		securedAPI.ServeHTTP(w, r)
 	})
 	root := http.NewServeMux()
@@ -1672,6 +1677,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"ok": true, "service": "artex", "version": BuildVersion, "build": currentBuildInfo(BuildVersion, BuildCommit)}
+	out["capabilities"] = map[string]bool{"model_telemetry_v1": true}
 	// The web UI shows a banner on every page for a degraded isolation (isolation.go).
 	if s.isolation.Mode != "" {
 		out["isolation"] = s.isolation
