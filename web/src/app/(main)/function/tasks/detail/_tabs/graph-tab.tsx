@@ -2,9 +2,10 @@
 
 import * as React from "react";
 
-import { Card, CardContent } from "@/components/ui/card";
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type { Edge, TaskNode } from "@/lib/types";
 
 export function GraphTab({ taskId }: { taskId: string }) {
@@ -38,17 +39,17 @@ export function GraphTab({ taskId }: { taskId: string }) {
         });
     };
     load();
-    const timer = setInterval(load, 20000);
+    const stopPolling = setVisibleInterval(load, 20000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stopPolling();
     };
   }, [taskId]);
 
   return (
     <Card>
       <CardContent className="p-0">
-        <ExplorationGraph nodes={nodes} edges={edges} className="h-[72vh]" />
+        <ExplorationGraph nodes={nodes} edges={edges} taskId={taskId} className="h-[72vh]" />
       </CardContent>
     </Card>
   );

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -69,6 +71,9 @@ func (s *Server) wireInterceptReviewer() {
 const closedJudgeMaxTokens = 1536
 
 // judgeProvider resolves the judge profile (0 → active/default) to a provider.
+// It verifies a cached provider still matches the current profile row, so a
+// judge call cannot use an old model/endpoint while the revision digest binds
+// to the new database configuration.
 func (s *Server) judgeProvider(profileID int64) (llm.Provider, int64, error) {
 	if profileID == 0 {
 		if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
@@ -78,9 +83,21 @@ func (s *Server) judgeProvider(profileID int64) (llm.Provider, int64, error) {
 	if profileID == 0 {
 		return nil, 0, fmt.Errorf("no usable judge model is configured")
 	}
-	prov, _, ok := s.providerForProfile(profileID)
+	fresh, ok := s.loadProfileConfig(profileID)
 	if !ok {
 		return nil, profileID, fmt.Errorf("judge model profile %d is unavailable", profileID)
+	}
+	s.provCacheMu.Lock()
+	if e := s.provByProfile[profileID]; e != nil && e.cfg != fresh {
+		delete(s.provByProfile, profileID)
+	}
+	s.provCacheMu.Unlock()
+	prov, cfg, ok := s.providerForProfile(profileID)
+	if !ok {
+		return nil, profileID, fmt.Errorf("judge model profile %d is unavailable", profileID)
+	}
+	if cfg != fresh {
+		return nil, profileID, fmt.Errorf("judge model profile %d changed while preparing the review", profileID)
 	}
 	return prov, profileID, nil
 }
@@ -141,7 +158,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req interceptRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -169,7 +186,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req interceptRuleReq
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -217,7 +234,7 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -231,6 +248,17 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 
 // --- pending (ask) ---
 
+// interceptPendingDTO is a pending row plus its risk score. The embedded row
+// keeps every existing JSON field; the score is computed on read, never stored.
+type interceptPendingDTO struct {
+	db.InterceptPending
+	Risk intercept.RiskReport `json:"risk"`
+}
+
+func pendingDTO(p db.InterceptPending) interceptPendingDTO {
+	return interceptPendingDTO{InterceptPending: p, Risk: intercept.ScoreRisk(p.ToolName, p.ToolInput)}
+}
+
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -241,32 +269,19 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if pending == nil {
-		pending = []db.InterceptPending{}
+	out := make([]interceptPendingDTO, 0, len(pending))
+	for _, p := range pending {
+		out = append(out, pendingDTO(p))
 	}
-	writeJSON(w, 200, map[string]any{"pending": pending})
+	writeJSON(w, 200, map[string]any{"pending": out})
 }
 
 func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	id, ok := pathInt(r, "id")
+	_, p, ok := s.interceptPendingFromPath(w, r)
 	if !ok {
-		writeErr(w, 400, "bad pending id")
 		return
 	}
-	p, err := pg.GetInterceptPending(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if p == nil {
-		writeErr(w, 404, "not found")
-		return
-	}
-	writeJSON(w, 200, p)
+	writeJSON(w, 200, pendingDTO(*p))
 }
 
 func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) {
@@ -357,9 +372,9 @@ func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 		return filter, fmt.Errorf("decision_source must be model, rule, target or unknown")
 	}
 	switch filter.DecidedBy {
-	case "", "human", "rule", "model", "system":
+	case "", "human", "rule", "model", "system", db.DecidedByTurbo:
 	default:
-		return filter, fmt.Errorf("decided_by must be human, rule, model or system")
+		return filter, fmt.Errorf("decided_by must be human, rule, model, system or turbo")
 	}
 	return filter, nil
 }
@@ -387,8 +402,12 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Decision string `json:"decision"` // "allowed" | "denied"
+		// AllowEgress writes operator-approved task scope for the host and
+		// addresses this target approval pins. The host comes from the stored
+		// request. A denial ignores the flag.
+		AllowEgress bool `json:"allow_egress"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -398,7 +417,22 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	// On a target request "allowed" pins the addresses the request displayed.
 	// Every human decision records who took it and from where.
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", s.approver(r), clientIP(r, s.trustedProxies)); err != nil {
+	var granted []string
+	var grantedTaskID int64
+	var grantErr error
+	err := s.m.interceptor.DecideBeforeRelease(id, req.Decision == "allowed", s.approver(r), clientIP(r, s.trustedProxies), func(tx *sql.Tx, taskID int64, target db.InterceptTarget) error {
+		if !(req.AllowEgress && req.Decision == "allowed") || taskID <= 0 {
+			return nil
+		}
+		granted, grantErr = s.grantPinnedTarget(tx, taskID, target)
+		if grantErr != nil {
+			granted = nil
+			return fmt.Errorf("%s", egressGrantErrorLabel)
+		}
+		grantedTaskID = taskID
+		return nil
+	})
+	if err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -411,7 +445,105 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	if len(granted) > 0 && grantedTaskID > 0 {
+		s.resetTaskFrontierGate(strconv.FormatInt(grantedTaskID, 10))
+	}
+	resp := map[string]any{"ok": true}
+	if req.Decision == "allowed" && s.sandboxMode == sandbox.ModeRequired {
+		resp["sandbox_egress_note"] = sandboxGateApprovalNote
+	}
+	if req.AllowEgress && req.Decision == "allowed" {
+		applyEgressGrant(resp, granted, grantErr)
+	}
+	writeJSON(w, 200, resp)
+}
+
+// maxBatchDecide bounds one batch decision request.
+
+const sandboxGateApprovalNote = "Target-gate approval clears the tool approval gate only; in ARTEX_SANDBOX=required mode, worker egress still requires an operator-approved Task Scope entry (POST /api/tasks/{id}/scope) or task allow rule."
+
+const maxBatchDecide = 100
+
+type batchDecideResult struct {
+	ID            int64    `json:"id"`
+	OK            bool     `json:"ok"`
+	Error         string   `json:"error,omitempty"`
+	EgressGranted []string `json:"egress_granted,omitempty"`
+	EgressError   string   `json:"egress_error,omitempty"`
+}
+
+// interceptBatchDecide applies one human decision to several pending requests.
+// Each id goes through the same DecideBeforeRelease as the single decide route,
+// with the same approver and address: the pin, the egress grant, and the status
+// update commit together. One id failing (already decided, empty target pin, or
+// an egress grant that rolled the decision back) is reported for that id and
+// does not stop the others.
+func (s *Server) interceptBatchDecide(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs         []int64 `json:"ids"`
+		Decision    string  `json:"decision"` // "allowed" | "denied"
+		AllowEgress bool    `json:"allow_egress"`
+	}
+	if err := decode(w, r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.Decision != "allowed" && req.Decision != "denied" {
+		writeErr(w, 400, "decision must be allowed or denied")
+		return
+	}
+	if len(req.IDs) == 0 || len(req.IDs) > maxBatchDecide {
+		writeErr(w, 400, fmt.Sprintf("ids must list between 1 and %d pending ids", maxBatchDecide))
+		return
+	}
+	seen := make(map[int64]bool, len(req.IDs))
+	ids := make([]int64, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		if id <= 0 {
+			writeErr(w, 400, fmt.Sprintf("bad pending id %d", id))
+			return
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	approver, addr := s.approver(r), clientIP(r, s.trustedProxies)
+	results := make([]batchDecideResult, 0, len(ids))
+	decided := 0
+	for _, id := range ids {
+		res := batchDecideResult{ID: id, OK: true}
+		var granted []string
+		var grantedTaskID int64
+		err := s.m.interceptor.DecideBeforeRelease(id, req.Decision == "allowed", approver, addr, func(tx *sql.Tx, taskID int64, target db.InterceptTarget) error {
+			if !(req.AllowEgress && req.Decision == "allowed") || taskID <= 0 {
+				return nil
+			}
+			var err error
+			granted, err = s.grantPinnedTarget(tx, taskID, target)
+			if err != nil {
+				granted = nil
+				return fmt.Errorf("%s", egressGrantErrorLabel)
+			}
+			grantedTaskID = taskID
+			return nil
+		})
+		if err != nil {
+			res.OK, res.Error = false, err.Error()
+		} else {
+			decided++
+			res.EgressGranted = granted
+			if len(granted) > 0 && grantedTaskID > 0 {
+				s.resetTaskFrontierGate(strconv.FormatInt(grantedTaskID, 10))
+			}
+		}
+		results = append(results, res)
+	}
+	resp := map[string]any{"decided": decided, "failed": len(ids) - decided, "results": results}
+	if req.Decision == "allowed" && decided > 0 && s.sandboxMode == sandbox.ModeRequired {
+		resp["sandbox_egress_note"] = sandboxGateApprovalNote
+	}
+	writeJSON(w, 200, resp)
 }
 
 // alwaysAllowPriority places "always allow" rules below every default and
@@ -422,22 +554,8 @@ const alwaysAllowPriority = -1000
 // The request body is never read: the command comes from the stored row, so a
 // caller cannot choose what gets allowed. The request itself stays pending.
 func (s *Server) interceptAlwaysAllow(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	id, ok := pathInt(r, "id")
+	pg, p, ok := s.interceptPendingFromPath(w, r)
 	if !ok {
-		writeErr(w, 400, "bad pending id")
-		return
-	}
-	p, err := pg.GetInterceptPending(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if p == nil {
-		writeErr(w, 404, "not found")
 		return
 	}
 	if p.Status != "pending" {
@@ -577,7 +695,7 @@ func (s *Server) targetGateSetExemptions(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Exemptions []db.TargetExemption `json:"exemptions"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -627,7 +745,7 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		EnabledTools []string `json:"enabled_tools"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -652,7 +770,7 @@ func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, r *http.Request)
 // interceptSetJudgeConfig persists the judge configuration.
 func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request) {
 	var req intercept.JudgeConfig
-	if err := decode(r, &req); err != nil {
+	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -833,4 +951,26 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"conversation_id": target.ConversationID, "task_id": target.TaskID, "session": target.Session, "seq": target.Seq, "items": activityDTOs(target.Items)})
+}
+
+func (s *Server) interceptPendingFromPath(w http.ResponseWriter, r *http.Request) (*db.DB, *db.InterceptPending, bool) {
+	pg := s.pg(w)
+	if pg == nil {
+		return nil, nil, false
+	}
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "bad pending id")
+		return nil, nil, false
+	}
+	p, err := pg.GetInterceptPending(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return nil, nil, false
+	}
+	if p == nil {
+		writeErr(w, 404, "not found")
+		return nil, nil, false
+	}
+	return pg, p, true
 }

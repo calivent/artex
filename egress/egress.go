@@ -1,9 +1,12 @@
 // Package egress is the governor the platform-owned HTTP requests to a target
 // pass through (WebFetch, the http custom tools, the enrich probe). A noise
-// profile (ARTEX_NOISE_PROFILE) sets every lever: a token bucket, a jitter and a
+// profile (the noise_profile setting, else ARTEX_NOISE_PROFILE; SetProfile
+// changes it at runtime) sets every lever: a token bucket, a jitter and a
 // concurrency cap per host, a global concurrency cap, backoff on 429/503, and,
 // for the GET requests of one task, coalescing and a short cache. The default
 // profile, off, is a strict passthrough: requests and timing are unchanged.
+// Backoff is separate: the recording proxy uses it, whatever the profile, for a
+// host that answered with a rate limit.
 package egress
 
 import (
@@ -12,20 +15,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/Autumn-27/artex/intercept"
+	"golang.org/x/net/idna"
 )
 
 // Profile is one noise level. The zero Profile is off. Later levers (scanner
@@ -54,42 +60,107 @@ var Profiles = map[string]Profile{
 	"aggressive": {Name: "aggressive", RPS: 20, Burst: 40, MaxPerHost: 4, MaxGlobal: 32, Jitter: 0.1, CacheTTL: 10 * time.Second, MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 10 * time.Second},
 }
 
+// ProfileByName returns the profile name names (off, quiet, balanced or
+// aggressive, any case); ok is false for any other name, "" included. A profile
+// other than off carries ARTEX_TARGET_USER_AGENT; off stays a strict passthrough.
+func ProfileByName(name string) (p Profile, ok bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "off" {
+		return Profile{Name: "off"}, true
+	}
+	if p, ok = Profiles[name]; !ok {
+		return Profile{Name: "off"}, false
+	}
+	if ua := strings.TrimSpace(os.Getenv("ARTEX_TARGET_USER_AGENT")); strings.ContainsFunc(ua, unicode.IsControl) {
+		slog.Warn("[egress] ARTEX_TARGET_USER_AGENT contains a control character, ignored")
+	} else {
+		p.UserAgent = ua
+	}
+	return p, true
+}
+
 // ProfileFromEnv returns the profile ARTEX_NOISE_PROFILE names; unset, "off" or
 // unknown is off.
 func ProfileFromEnv() Profile {
-	name := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_NOISE_PROFILE")))
-	p, ok := Profiles[name]
-	if !ok {
-		if name != "" && name != "off" {
-			log.Printf("[egress] ARTEX_NOISE_PROFILE=%q is not off, quiet, balanced or aggressive; using off", name)
-		}
-		return Profile{Name: "off"}
-	}
-	if ua := strings.TrimSpace(os.Getenv("ARTEX_TARGET_USER_AGENT")); strings.ContainsFunc(ua, unicode.IsControl) {
-		log.Printf("[egress] ARTEX_TARGET_USER_AGENT contains a control character; ignored")
-	} else {
-		p.UserAgent = ua
+	name := strings.TrimSpace(os.Getenv("ARTEX_NOISE_PROFILE"))
+	p, ok := ProfileByName(name)
+	if !ok && name != "" {
+		slog.Warn("[egress] unknown noise profile, using off", "ARTEX_NOISE_PROFILE", name)
 	}
 	return p
 }
 
-// Shared is the one governor of the process, built from the environment on
-// first use; WebFetch, the http custom tools and the enrich probe all use it.
-// Under a profile it logs the noise counter of each host once a minute.
-var Shared = sync.OnceValue(func() *Governor {
-	g := New(ProfileFromEnv())
-	log.Printf("[egress] noise profile: %s", g.p.Name)
-	if !g.off() {
+// current is the governor new requests use. SetProfile replaces it; a request
+// already in flight keeps the governor it started on, so its slots are
+// released where they were taken.
+var (
+	current      atomic.Pointer[Governor]
+	initCurrent  sync.Once
+	reporterOnce sync.Once
+	reportHold   sync.Mutex
+)
+
+// Current returns the governor of the process: the one SetProfile published
+// last, or, before any SetProfile, one built from the environment on first use.
+// WebFetch, the http custom tools and the enrich probe resolve it per request.
+func Current() *Governor {
+	if g := current.Load(); g != nil {
+		return g
+	}
+	initCurrent.Do(func() {
+		g := New(ProfileFromEnv())
+		if current.CompareAndSwap(nil, g) {
+			slog.Info("[egress] noise profile active", "profile", g.p.Name)
+		}
+		startReporter()
+	})
+	return current.Load()
+}
+
+// CurrentProfile is the profile of Current.
+func CurrentProfile() Profile { return Current().p }
+
+// SetProfile builds a governor for p and publishes it: new requests use it,
+// requests in flight finish on the previous one. The counters start afresh.
+func SetProfile(p Profile) *Governor {
+	g := New(p)
+	current.Store(g)
+	slog.Info("[egress] noise profile active", "profile", g.p.Name)
+	startReporter()
+	return g
+}
+
+// startReporter starts the one package-level ticker that logs, once a minute,
+// the noise counter of each host of the current governor. SetProfile never
+// starts another.
+func startReporter() {
+	reporterOnce.Do(func() {
 		go func() {
-			for range time.Tick(time.Minute) {
-				for _, l := range g.report() {
-					log.Print(l)
-				}
+			t := time.NewTicker(time.Minute)
+			defer t.Stop()
+			for range t.C {
+				reportCurrent()
 			}
 		}()
+	})
+}
+
+func reportCurrent() {
+	reportHold.Lock()
+	lines := Current().report()
+	reportHold.Unlock()
+	for _, l := range lines {
+		slog.Info(l)
 	}
-	return g
-})
+}
+
+// HoldReport keeps the minute reporter from starting a new minute until the
+// returned func is called, so the counters of Current read by a test are not
+// reset under it. A report due meanwhile runs once the hold is released.
+func HoldReport() (release func()) {
+	reportHold.Lock()
+	return sync.OnceFunc(reportHold.Unlock)
+}
 
 // Governor holds the per-host state and the per-task response cache.
 type Governor struct {
@@ -104,7 +175,9 @@ type hostState struct {
 	slots     chan struct{}
 	tokens    float64
 	last      time.Time
-	notBefore time.Time // end of a 429/503 backoff
+	reserved  int           // tokens reserved so far
+	notBefore time.Time     // end of a 429/503 backoff
+	paused    time.Duration // total length of the backoffs so far
 	// noise counter of the current minute, and the peak per minute so far
 	sent, dupes, inflight, peakInflight, peakRPM int
 }
@@ -123,10 +196,26 @@ func New(p Profile) *Governor {
 
 func (g *Governor) off() bool { return g.p.RPS <= 0 }
 
-// HostKey is the lowercased host, with the port when it is not the default.
+// Profile is the profile g was built for.
+func (g *Governor) Profile() Profile { return g.p }
+
+// HostKey groups equivalent DNS names and IP literals into one pacing bucket.
+// It does not resolve DNS: distinct virtual hosts keep independent budgets.
 func HostKey(u *url.URL) string {
-	h, p := strings.ToLower(u.Hostname()), u.Port()
-	if p == "" || (u.Scheme == "http" && p == "80") || (u.Scheme == "https" && p == "443") {
+	h, p := u.Hostname(), u.Port()
+	if addr, err := netip.ParseAddr(h); err == nil {
+		h = addr.Unmap().String() // preserve a scoped IPv6 address's zone
+	} else {
+		h = strings.TrimSuffix(strings.ToLower(h), ".")
+		if ascii, err := idna.Lookup.ToASCII(h); err == nil {
+			h = strings.TrimSuffix(ascii, ".")
+		}
+	}
+	if port, err := strconv.ParseUint(p, 10, 16); err == nil {
+		p = strconv.FormatUint(port, 10)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if p == "" || (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
 		return h
 	}
 	return net.JoinHostPort(h, p)
@@ -151,7 +240,9 @@ func (g *Governor) host(key string) *hostState {
 
 // acquire waits for a host slot, a token of the host's bucket (or the end of
 // its backoff) plus the jitter, then a global slot, taken last so a waiting
-// host holds no global slot. release frees both; it may be called twice.
+// host holds no global slot. If the host was paused meanwhile, it gives the
+// global slot back and waits again, on the same token, for its turn after the pause. release frees both; it
+// may be called twice.
 func (g *Governor) acquire(ctx context.Context, key string) (release func(), err error) {
 	h := g.host(key)
 	select {
@@ -159,18 +250,38 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if err = sleep(ctx, g.reserve(h)+g.jitter()); err == nil {
-		select {
-		case g.global <- struct{}{}:
-		case <-ctx.Done():
-			err = ctx.Err()
+	wait, turn, n := g.reserve(h)
+	for {
+		if err = sleep(ctx, wait+g.jitter()); err == nil {
+			select {
+			case g.global <- struct{}{}:
+				// select picks at random when ctx has ended too.
+				if err = ctx.Err(); err != nil {
+					<-g.global
+				}
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
 		}
+		if err != nil {
+			// Nothing was sent: give the token back, unless a later request
+			// already has its turn after this one.
+			g.mu.Lock()
+			if h.reserved == n {
+				h.tokens++
+			}
+			g.mu.Unlock()
+			<-h.slots
+			return nil, err
+		}
+		// Another response may have paused the host during the wait.
+		g.mu.Lock()
+		if wait = h.untilTurn(turn); wait <= 0 {
+			break
+		}
+		g.mu.Unlock()
+		<-g.global
 	}
-	if err != nil {
-		<-h.slots
-		return nil, err
-	}
-	g.mu.Lock()
 	h.sent++
 	h.inflight++
 	h.peakInflight = max(h.peakInflight, h.inflight)
@@ -181,14 +292,46 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 	}, nil
 }
 
-// reserve takes a token from h and returns how long to wait for it.
-func (g *Governor) reserve(h *hostState) time.Duration {
+// reserve takes a token from h and returns how long to wait for it, its turn
+// (see untilTurn) and its number among the tokens taken.
+func (g *Governor) reserve(h *hostState) (wait time.Duration, turn time.Time, n int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.refill(h)
+	h.tokens--
+	h.reserved++
+	turn = h.last.Add(time.Duration(-h.tokens/g.p.RPS*float64(time.Second)) - h.paused)
+	return h.untilTurn(turn), turn, h.reserved
+}
+
+// refill adds to h the tokens earned since the last call. g.mu is held.
+func (g *Governor) refill(h *hostState) {
 	now := time.Now()
-	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*g.p.RPS) - 1
+	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*g.p.RPS)
 	h.last = now
-	return max(time.Duration(-h.tokens/g.p.RPS*float64(time.Second)), h.notBefore.Sub(now), 0)
+}
+
+// untilTurn is the wait for a turn, which every pause moves back by its length,
+// and for the end of the current pause. g.mu is held.
+func (h *hostState) untilTurn(turn time.Time) time.Duration {
+	return max(time.Until(turn.Add(h.paused)), time.Until(h.notBefore), 0)
+}
+
+// pause stops the requests to h for d. The host earns no tokens meanwhile, so
+// the waiting requests keep their pace after it.
+func (g *Governor) pause(h *hostState, d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refill(h)
+	from, until := h.last, h.last.Add(d)
+	if h.notBefore.After(from) {
+		from = h.notBefore
+	}
+	if added := until.Sub(from); added > 0 {
+		h.notBefore = until
+		h.paused += added
+		h.tokens -= added.Seconds() * g.p.RPS
+	}
 }
 
 // backoff is the wait after a 429/503: Retry-After (seconds or HTTP date), else
@@ -196,8 +339,18 @@ func (g *Governor) reserve(h *hostState) time.Duration {
 // asks for more than MaxDelay.
 func (g *Governor) backoff(h http.Header, attempt int) (d time.Duration, ok bool) {
 	v := strings.TrimSpace(h.Get("Retry-After"))
-	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-		return time.Duration(n) * time.Second, time.Duration(n)*time.Second <= g.p.MaxDelay
+	// On ErrRange n is the largest int64, which is beyond MaxDelay. ParseInt may
+	// return it before it reaches an invalid character, so check for digits only.
+	n, err := strconv.ParseInt(v, 10, 64)
+	if errors.Is(err, strconv.ErrRange) && strings.Trim(v, "0123456789") == "" {
+		err = nil
+	}
+	if err == nil && n >= 0 {
+		maxSec := max(int64(g.p.MaxDelay/time.Second), 0)
+		if n > maxSec {
+			return 0, false
+		}
+		return time.Duration(n) * time.Second, true
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		return max(time.Until(t), 0), time.Until(t) <= g.p.MaxDelay
@@ -237,6 +390,35 @@ func (g *Governor) report() []string {
 		h.sent, h.dupes, h.peakInflight = 0, 0, h.inflight
 	}
 	sort.Strings(out)
+	return out
+}
+
+// HostNoise is the noise counter of one host: the current minute (RPM,
+// DuplicatesAvoided, PeakInflight), the peak per minute so far, and the
+// requests in flight now.
+type HostNoise struct {
+	Host              string `json:"host"`
+	RPM               int    `json:"rpm"`
+	PeakRPM           int    `json:"peak_rpm"`
+	PeakInflight      int    `json:"peak_inflight"`
+	Inflight          int    `json:"inflight"`
+	DuplicatesAvoided int    `json:"duplicates_avoided"`
+}
+
+// Snapshot returns the counter of every host that has sent or deduplicated a
+// request, sorted by host. Unlike report it starts no new minute.
+func (g *Governor) Snapshot() []HostNoise {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := []HostNoise{}
+	for key, h := range g.hosts {
+		if h.sent == 0 && h.dupes == 0 && h.inflight == 0 && h.peakRPM == 0 {
+			continue
+		}
+		out = append(out, HostNoise{Host: key, RPM: h.sent, PeakRPM: max(h.peakRPM, h.sent),
+			PeakInflight: h.peakInflight, Inflight: h.inflight, DuplicatesAvoided: h.dupes})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	return out
 }
 
@@ -344,6 +526,25 @@ type transport struct {
 	base      http.RoundTripper
 }
 
+// Dynamic returns base (nil: http.DefaultTransport) governed by the governor
+// current at each request, for a client built once and kept: a later
+// SetProfile applies to its next request. Off, the request goes to base as is.
+func Dynamic(namespace string, base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return dynamicTransport{namespace, base}
+}
+
+type dynamicTransport struct {
+	namespace string
+	base      http.RoundTripper
+}
+
+func (d dynamicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return Current().Transport(d.namespace, d.base).RoundTrip(req)
+}
+
 const maxSharedBody = 2 << 20 // a larger response is neither coalesced nor cached
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -401,8 +602,9 @@ type stored struct {
 
 // send makes one request within the host's limits. A 429/503 pauses the host
 // and, for a bodiless GET/HEAD/OPTIONS, is retried up to MaxRetries times; a
-// request that may change state is never retried. The slots are held until
-// the response body is closed.
+// request that may change state is never retried. JS bot checkpoints on
+// 403/429/503 instead close the body and return a BotCheckpoint error before
+// backoff. The slots are held until the response body is closed.
 func (t *transport) send(req *http.Request) (*http.Response, error) {
 	host := HostKey(req.URL)
 	for attempt := 0; ; attempt++ {
@@ -416,16 +618,19 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		resp.Body = &releaseBody{resp.Body, release}
+		if checkpoint, ok := detectResponseBotCheckpoint(resp); ok {
+			resp.Body.Close()
+			return nil, checkpoint
+		}
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
 			return resp, nil
 		}
 		d, ok := t.g.backoff(resp.Header, attempt)
-		t.g.mu.Lock()
-		h := t.g.hosts[host]
-		if until := time.Now().Add(min(d, t.g.p.MaxDelay)); until.After(h.notBefore) {
-			h.notBefore = until
+		// A Retry-After beyond MaxDelay still pauses the host for MaxDelay.
+		if !ok {
+			d = t.g.p.MaxDelay
 		}
-		t.g.mu.Unlock()
+		t.g.pause(t.g.host(host), min(d, t.g.p.MaxDelay))
 		idempotent := req.Method == http.MethodGet || req.Method == http.MethodHead || req.Method == http.MethodOptions
 		if !ok || !idempotent || (req.Body != nil && req.Body != http.NoBody) || attempt >= t.g.p.MaxRetries {
 			return resp, nil
